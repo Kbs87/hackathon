@@ -1,52 +1,42 @@
-import { 
-  ActiveOrder, 
-  EscrowSplitBreakdown, 
-  OrderStatus, 
-  PaymentMethod, 
-  EscrowTransactionRecord, 
-  AuditLogRecord 
+import {
+  AuditLog,
+  ChapaPayment,
+  EscrowBreakdown,
+  EscrowTransaction,
+  LaborBooking,
+  Order,
+  OrderItem,
+  OrderStatus,
+  Role,
+  RouteResult,
 } from './types';
+
+export const SUPPLIER_FEE_RATE = 0.05;
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+let idCounter = 0;
+export function makeId(prefix: string): string {
+  idCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${idCounter}`;
+}
 
 export function calculateEscrowBreakdown(
   materialCost: number,
-  freightCost: number,
+  deliveryFee: number,
   laborCost: number
-): EscrowSplitBreakdown {
-  const totalOrderAmount = parseFloat((materialCost + freightCost + laborCost).toFixed(2));
-  
-  // Escrow Milestones
-  const deposit20Amount = parseFloat((totalOrderAmount * 0.20).toFixed(2));
-  const remaining80Amount = parseFloat((totalOrderAmount * 0.80).toFixed(2));
-  
-  // Logistics fuel advance (50% of freight fee)
-  const driverFuelAdvance50Amount = parseFloat((freightCost * 0.50).toFixed(2));
-  
-  // Split Commissions & Net Payouts upon delivery & OTP verification
-  const supplierFee = parseFloat((materialCost * 0.05).toFixed(2)); // 5% BuildLink marketplace fee
-  const supplierPayout = parseFloat((materialCost - supplierFee).toFixed(2)); // 95%
-  
-  const driverCommissionFee = parseFloat((freightCost * 0.10).toFixed(2)); // 10% BuildLink logistics fee
-  const driverTotalEarnings = parseFloat((freightCost - driverCommissionFee).toFixed(2)); // 90%
-  const driverFinalPayoutAmount = parseFloat((driverTotalEarnings - driverFuelAdvance50Amount).toFixed(2)); // Remaining 40%
-  
-  const laborCrewPayout = parseFloat(laborCost.toFixed(2)); // 100% full wage protection
-  const platformTreasuryTotal = parseFloat((supplierFee + driverCommissionFee).toFixed(2));
-
+): EscrowBreakdown {
+  const supplierGross = materialCost + deliveryFee;
+  const supplierFee = round2(supplierGross * SUPPLIER_FEE_RATE);
   return {
-    materialCost,
-    freightCost,
-    laborCost,
-    totalOrderAmount,
-    deposit20Amount,
-    remaining80Amount,
-    driverFuelAdvance50Amount,
-    driverFinalPayoutAmount,
-    supplierPayout,
+    materialCost: round2(materialCost),
+    deliveryFee: round2(deliveryFee),
+    laborCost: round2(laborCost),
+    totalHeld: round2(supplierGross + laborCost),
     supplierFee,
-    driverTotalEarnings,
-    driverCommissionFee,
-    laborCrewPayout,
-    platformTreasuryTotal
+    supplierPayout: round2(supplierGross - supplierFee),
+    agentPayout: round2(laborCost),
+    platformFee: supplierFee,
   };
 }
 
@@ -54,245 +44,300 @@ export function generate4DigitOTP(): string {
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
 
-/**
- * Step 1: Deposit Payment
- * Buyer deposits 20%. Order is LOCKED in escrow.
- * Automatically dispatches 50% fuel advance to Isuzu Driver.
- */
-export function lockOrderDeposit(
-  order: ActiveOrder,
-  paymentMethod: PaymentMethod,
-  referenceCode: string
-): ActiveOrder {
-  const now = new Date().toISOString();
-  
-  const depositTxn: EscrowTransactionRecord = {
-    id: `txn-dep-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'DEPOSIT_20',
-    recipientType: 'ESCROW_VAULT',
-    recipientName: 'BuildLink Secure Escrow Vault',
-    paymentGateway: paymentMethod,
-    referenceCode,
-    amount: order.breakdown.deposit20Amount,
-    status: 'LOCKED_IN_ESCROW',
-    notes: '20% Buyer Escrow Commitment Locked',
-    timestamp: now
-  };
+function log(
+  order: Pick<Order, 'id'>,
+  actorRole: Role | 'SYSTEM',
+  actorName: string,
+  action: string,
+  details: string,
+  timestamp: string
+): AuditLog {
+  return { id: makeId('log'), orderId: order.id, actorRole, actorName, action, details, timestamp };
+}
 
-  const fuelAdvanceTxn: EscrowTransactionRecord = {
-    id: `txn-fuel-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'FUEL_ADVANCE_50',
-    recipientType: 'DRIVER',
-    recipientName: order.driver ? `${order.driver.name} (Isuzu Driver)` : 'Assigned Driver',
-    paymentGateway: paymentMethod,
-    referenceCode: `ADV-${referenceCode.slice(-6)}`,
-    amount: order.breakdown.driverFuelAdvance50Amount,
-    status: 'RELEASED_TO_BENEFICIARY',
-    notes: '50% Driver Fuel Advance Auto-Disbursed on Order Lock',
-    timestamp: now
-  };
-
-  const depositLog: AuditLogRecord = {
-    id: `log-${Date.now()}-1`,
-    orderId: order.id,
-    actorRole: 'BUYER',
-    actorName: order.buyer.name,
-    action: 'DEPOSIT_20_LOCKED',
-    details: `Paid ${order.breakdown.deposit20Amount} ETB (20% deposit) via ${paymentMethod} [Ref: ${referenceCode}]. Escrow locked.`,
-    timestamp: now
-  };
-
-  const fuelLog: AuditLogRecord = {
-    id: `log-${Date.now()}-2`,
-    orderId: order.id,
-    actorRole: 'SYSTEM_ESCROW',
-    actorName: 'BuildLink Escrow Engine',
-    action: 'FUEL_ADVANCE_DISBURSED',
-    details: `Auto-transferred ${order.breakdown.driverFuelAdvance50Amount} ETB fuel advance to driver ${order.driver?.name || 'fleet wallet'}.`,
-    timestamp: now
-  };
-
+function transition(order: Order, status: OrderStatus, entry: AuditLog, extra: Partial<Order> = {}): Order {
   return {
     ...order,
-    status: 'ORDER_LOCKED',
-    currentStep: 2,
-    paymentMethod,
-    escrowTransactions: [...order.escrowTransactions, depositTxn, fuelAdvanceTxn],
-    auditLogs: [...order.auditLogs, depositLog, fuelLog],
-    updatedAt: now
+    ...extra,
+    status,
+    auditLogs: [...order.auditLogs, entry],
+    updatedAt: entry.timestamp,
   };
 }
 
-/**
- * Step 2: Driver Dispatches & Transit
- */
-export function dispatchOrderToTransit(order: ActiveOrder): ActiveOrder {
-  const now = new Date().toISOString();
-  
-  const transitLog: AuditLogRecord = {
-    id: `log-${Date.now()}`,
-    orderId: order.id,
-    actorRole: 'DRIVER',
-    actorName: order.driver?.name || 'Driver',
-    action: 'DISPATCHED_IN_TRANSIT',
-    details: `Truck ${order.truck?.plateNumber || ''} loaded and en route to ${order.deliverySiteAddress}. Live GPS tracking active.`,
-    timestamp: now
-  };
-
-  return {
-    ...order,
-    status: 'IN_TRANSIT',
-    currentStep: 3,
-    auditLogs: [...order.auditLogs, transitLog],
-    updatedAt: now
-  };
-}
-
-/**
- * Step 3: Truck Arrives at Site Gate
- */
-export function markTruckArrivedAtSite(order: ActiveOrder): ActiveOrder {
-  const now = new Date().toISOString();
-  
-  const arrivedLog: AuditLogRecord = {
-    id: `log-${Date.now()}`,
-    orderId: order.id,
-    actorRole: 'DRIVER',
-    actorName: order.driver?.name || 'Driver',
-    action: 'ARRIVED_AT_SITE',
-    details: `Truck arrived at construction site gate. Awaiting 4-digit OTP from Site Manager (${order.buyer.name}).`,
-    timestamp: now
-  };
-
-  return {
-    ...order,
-    status: 'ARRIVED_AT_SITE',
-    currentStep: 4,
-    auditLogs: [...order.auditLogs, arrivedLog],
-    updatedAt: now
-  };
-}
-
-/**
- * Step 4: Site Manager enters 4-Digit OTP
- * Validates OTP -> Changes state to DELIVERED_AND_VERIFIED -> Instantly releases split payouts.
- */
-export function verifyDeliveryOTP(order: ActiveOrder, inputOtp: string): {
-  success: boolean;
-  message: string;
-  updatedOrder?: ActiveOrder;
-} {
-  if (order.otpCode !== inputOtp.trim()) {
-    return {
-      success: false,
-      message: 'Invalid 4-Digit OTP. Please check the SMS sent to the Site Manager phone.'
-    };
+function guard(order: Order, allowed: OrderStatus[], action: string) {
+  if (allowed.indexOf(order.status) === -1) {
+    throw new Error(`Cannot ${action} while the order is ${order.status}.`);
   }
+}
 
-  const now = new Date().toISOString();
-  const refBase = `SPLIT-${Math.floor(100000 + Math.random() * 900000)}`;
+export interface NewOrderInput {
+  orderNumber: string;
+  buyerId: string;
+  buyerName: string;
+  buyerPhone: string;
+  supplierId: string;
+  supplierName: string;
+  siteLocationId: string;
+  siteAddress: string;
+  route: RouteResult;
+  items: OrderItem[];
+  deliveryFee: number;
+  labor?: LaborBooking;
+}
 
-  // 1. Supplier Settlement (95%)
-  const supplierTxn: EscrowTransactionRecord = {
-    id: `txn-sup-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'FINAL_PAYOUT_SUPPLIER',
-    recipientType: 'SUPPLIER',
-    recipientName: order.supplier.companyName || order.supplier.name,
-    paymentGateway: order.paymentMethod,
-    referenceCode: `${refBase}-SUP`,
-    amount: order.breakdown.supplierPayout,
-    status: 'RELEASED_TO_BENEFICIARY',
-    notes: `95% Material Cost Settlement for ${order.orderNumber}`,
-    timestamp: now
+/**
+ * The buyer paid the full amount through Chapa. BuildLink records the money as HELD.
+ * Nothing goes to the supplier or agent until the buyer's OTP is verified.
+ */
+export function holdPayment(input: NewOrderInput, chapa: ChapaPayment): Order {
+  const materialCost = input.items.reduce((s, i) => s + i.subtotal, 0);
+  const breakdown = calculateEscrowBreakdown(materialCost, input.deliveryFee, input.labor?.cost || 0);
+  const id = makeId('order');
+  const ts = chapa.paidAt;
+
+  const heldTxn: EscrowTransaction = {
+    id: makeId('txn'),
+    orderId: id,
+    type: 'CHAPA_COLLECTION_HELD',
+    recipientName: 'BuildLink escrow (held)',
+    reference: chapa.txRef,
+    amount: breakdown.totalHeld,
+    status: 'HELD',
+    note: `Full payment collected through Chapa (${chapa.channel}) and held until delivery OTP`,
+    timestamp: ts,
   };
 
-  // 2. Driver Final Balance (Remaining 40%)
-  const driverTxn: EscrowTransactionRecord = {
-    id: `txn-drv-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'FINAL_PAYOUT_DRIVER',
-    recipientType: 'DRIVER',
-    recipientName: order.driver?.name || 'Driver',
-    paymentGateway: order.paymentMethod,
-    referenceCode: `${refBase}-DRV`,
-    amount: order.breakdown.driverFinalPayoutAmount,
-    status: 'RELEASED_TO_BENEFICIARY',
-    notes: `Remaining 40% Freight Balance settled upon delivery`,
-    timestamp: now
+  const order: Order = {
+    id,
+    orderNumber: input.orderNumber,
+    buyerId: input.buyerId,
+    buyerName: input.buyerName,
+    buyerPhone: input.buyerPhone,
+    supplierId: input.supplierId,
+    supplierName: input.supplierName,
+    siteLocationId: input.siteLocationId,
+    siteAddress: input.siteAddress,
+    route: input.route,
+    items: input.items,
+    labor: input.labor,
+    breakdown,
+    otpCode: generate4DigitOTP(),
+    status: 'PAID_HELD',
+    chapa,
+    transactions: [heldTxn],
+    auditLogs: [],
+    createdAt: ts,
+    updatedAt: ts,
   };
 
-  // 3. Labor Crew Payout (100%)
-  const laborTxn: EscrowTransactionRecord = {
-    id: `txn-lab-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'FINAL_PAYOUT_LABOR',
-    recipientType: 'LABOR_CREW',
-    recipientName: order.laborCrew?.crewName || 'Offloading Crew',
-    paymentGateway: order.paymentMethod,
-    referenceCode: `${refBase}-LAB`,
-    amount: order.breakdown.laborCrewPayout,
-    status: 'RELEASED_TO_BENEFICIARY',
-    notes: `100% Daily offloading wage protection released to crew leader`,
-    timestamp: now
-  };
+  order.auditLogs.push(
+    log(order, 'BUYER', input.buyerName, 'ORDER_PAID_HELD',
+      `Paid ${breakdown.totalHeld} ETB via Chapa [${chapa.txRef}]. Funds held by BuildLink.`, ts)
+  );
+  if (input.labor) {
+    order.auditLogs.push(
+      log(order, 'SYSTEM', 'BuildLink', 'LABOR_REQUESTED',
+        `${input.labor.workersRequested} workers requested from agent ${input.labor.agentName} at a fixed ${input.labor.cost} ETB.`, ts)
+    );
+  }
+  return order;
+}
 
-  // 4. Platform Fee Treasury Record
-  const platformTxn: EscrowTransactionRecord = {
-    id: `txn-fee-${Date.now()}`,
-    orderId: order.id,
-    transactionType: 'PLATFORM_FEE_SUPPLIER',
-    recipientType: 'PLATFORM_TREASURY',
-    recipientName: 'BuildLink Platform Treasury',
-    paymentGateway: order.paymentMethod,
-    referenceCode: `${refBase}-FEE`,
-    amount: order.breakdown.platformTreasuryTotal,
-    status: 'RELEASED_TO_BENEFICIARY',
-    notes: `5% Marketplace + 10% Logistics Platform Commission`,
-    timestamp: now
-  };
+export function acceptOrder(order: Order, actorName: string): Order {
+  guard(order, ['PAID_HELD'], 'accept');
+  const ts = new Date().toISOString();
+  return transition(order, 'ACCEPTED',
+    log(order, 'SUPPLIER', actorName, 'ORDER_ACCEPTED', 'Supplier accepted the order and is loading the truck.', ts));
+}
 
-  const otpLog: AuditLogRecord = {
-    id: `log-${Date.now()}-otp`,
-    orderId: order.id,
-    actorRole: 'BUYER',
-    actorName: order.buyer.name,
-    action: 'OTP_VERIFIED_BY_SITE_MANAGER',
-    details: `4-Digit OTP [${inputOtp}] verified on-site. Escrow funds unlocked.`,
-    timestamp: now
-  };
+export function startDelivery(order: Order, actorName: string): Order {
+  guard(order, ['ACCEPTED'], 'start delivery');
+  const ts = new Date().toISOString();
+  return transition(order, 'IN_TRANSIT',
+    log(order, 'SUPPLIER', actorName, 'DELIVERY_STARTED',
+      `Truck left the yard on the shortest route (${order.route.distanceKm} km, about ${order.route.etaMinutes} min).`, ts));
+}
 
-  const splitLog: AuditLogRecord = {
-    id: `log-${Date.now()}-split`,
-    orderId: order.id,
-    actorRole: 'SYSTEM_ESCROW',
-    actorName: 'BuildLink Escrow Engine',
-    action: 'ESCROW_SPLIT_DISBURSED',
-    details: `Auto-split executed: Supplier (${order.breakdown.supplierPayout} ETB), Driver (${order.breakdown.driverFinalPayoutAmount} ETB balance), Labor (${order.breakdown.laborCrewPayout} ETB), Treasury (${order.breakdown.platformTreasuryTotal} ETB).`,
-    timestamp: now
-  };
+export function markArrived(order: Order, actorName: string): Order {
+  guard(order, ['IN_TRANSIT'], 'mark arrived');
+  const ts = new Date().toISOString();
+  return transition(order, 'ARRIVED',
+    log(order, 'SUPPLIER', actorName, 'ARRIVED_AT_SITE',
+      `Truck at ${order.siteAddress}. Waiting for the buyer to inspect and enter the OTP.`, ts));
+}
 
-  const updatedOrder: ActiveOrder = {
+export function assignWorkers(order: Order, workerIds: string[], actorName: string): Order {
+  if (!order.labor) throw new Error('This order has no labor booking.');
+  if (workerIds.length !== order.labor.workersRequested) {
+    throw new Error(`Select exactly ${order.labor.workersRequested} workers.`);
+  }
+  const ts = new Date().toISOString();
+  const entry = log(order, 'AGENT', actorName, 'WORKERS_ASSIGNED', `${workerIds.length} workers assigned to the site.`, ts);
+  return {
     ...order,
-    status: 'DELIVERED_AND_VERIFIED',
-    currentStep: 5,
-    isOtpVerified: true,
-    escrowTransactions: [
-      ...order.escrowTransactions,
-      supplierTxn,
-      driverTxn,
-      laborTxn,
-      platformTxn
-    ],
-    auditLogs: [...order.auditLogs, otpLog, splitLog],
-    updatedAt: now
+    labor: { ...order.labor, assignedWorkerIds: workerIds, status: 'ASSIGNED' },
+    auditLogs: [...order.auditLogs, entry],
+    updatedAt: ts,
   };
+}
 
+export function markCrewOnSite(order: Order, actorName: string): Order {
+  if (!order.labor || order.labor.status !== 'ASSIGNED') throw new Error('Assign workers first.');
+  const ts = new Date().toISOString();
+  const entry = log(order, 'AGENT', actorName, 'CREW_ON_SITE', 'Offloading crew arrived at the site.', ts);
+  return {
+    ...order,
+    labor: { ...order.labor, status: 'ON_SITE' },
+    auditLogs: [...order.auditLogs, entry],
+    updatedAt: ts,
+  };
+}
+
+function payoutTransactions(order: Order, refBase: string, ts: string, supplierName: string): EscrowTransaction[] {
+  const txns: EscrowTransaction[] = [
+    {
+      id: makeId('txn'),
+      orderId: order.id,
+      type: 'TRANSFER_SUPPLIER',
+      recipientName: supplierName,
+      reference: `${refBase}-SUP`,
+      amount: order.breakdown.supplierPayout,
+      status: 'RELEASED',
+      note: 'Chapa transfer: materials and delivery minus 5% platform fee',
+      timestamp: ts,
+    },
+  ];
+  if (order.labor && order.breakdown.agentPayout > 0) {
+    txns.push({
+      id: makeId('txn'),
+      orderId: order.id,
+      type: 'TRANSFER_AGENT',
+      recipientName: order.labor.agentName,
+      reference: `${refBase}-AGT`,
+      amount: order.breakdown.agentPayout,
+      status: 'RELEASED',
+      note: `Chapa transfer: ${order.labor.workersRequested} workers, paid in full`,
+      timestamp: ts,
+    });
+  }
+  txns.push({
+    id: makeId('txn'),
+    orderId: order.id,
+    type: 'PLATFORM_FEE',
+    recipientName: 'BuildLink treasury',
+    reference: `${refBase}-FEE`,
+    amount: order.breakdown.platformFee,
+    status: 'RELEASED',
+    note: '5% marketplace fee on materials and delivery',
+    timestamp: ts,
+  });
+  return txns;
+}
+
+function markHeldAs(order: Order, status: 'RELEASED' | 'REFUNDED'): EscrowTransaction[] {
+  return order.transactions.map((t) => (t.type === 'CHAPA_COLLECTION_HELD' ? { ...t, status } : t));
+}
+
+/** The buyer inspected the goods and entered the OTP: release the held funds. */
+export function verifyOtpAndRelease(order: Order, inputOtp: string): { success: boolean; message: string; order?: Order } {
+  if (order.status !== 'ARRIVED') {
+    return { success: false, message: 'The OTP can be entered only after the truck arrives at the site.' };
+  }
+  if (order.otpCode !== inputOtp.trim()) {
+    return { success: false, message: 'Wrong OTP. Check the code sent to the buyer phone.' };
+  }
+  const ts = new Date().toISOString();
+  const refBase = `TRF-${Math.floor(100000 + Math.random() * 900000)}`;
+  const payouts = payoutTransactions(order, refBase, ts, order.supplierName);
+  const entries = [
+    log(order, 'BUYER', order.buyerName, 'OTP_VERIFIED', 'Buyer inspected the delivery and entered the correct OTP.', ts),
+    log(order, 'SYSTEM', 'BuildLink escrow', 'FUNDS_RELEASED',
+      `Released ${order.breakdown.supplierPayout} ETB to ${order.supplierName}` +
+        (order.labor ? `, ${order.breakdown.agentPayout} ETB to ${order.labor.agentName}` : '') +
+        `, fee ${order.breakdown.platformFee} ETB.`, ts),
+  ];
   return {
     success: true,
-    message: 'OTP Verified successfully! All escrow payouts have been disbursed.',
-    updatedOrder
+    message: 'Delivery confirmed. Funds released through Chapa transfers.',
+    order: {
+      ...order,
+      status: 'RELEASED',
+      transactions: [...markHeldAs(order, 'RELEASED'), ...payouts],
+      auditLogs: [...order.auditLogs, ...entries],
+      updatedAt: ts,
+    },
   };
 }
+
+/** The buyer rejected the goods. Money stays held for the admin. */
+export function rejectDelivery(order: Order, reason: string): Order {
+  guard(order, ['ARRIVED'], 'reject the delivery');
+  const ts = new Date().toISOString();
+  return transition(order, 'DISPUTED',
+    log(order, 'BUYER', order.buyerName, 'DELIVERY_REJECTED', `Buyer rejected the delivery: ${reason}. Funds stay held.`, ts),
+    { dispute: { reason, raisedAt: ts } });
+}
+
+export function refundOrder(order: Order, adminName: string): Order {
+  guard(order, ['DISPUTED'], 'refund');
+  const ts = new Date().toISOString();
+  const refund: EscrowTransaction = {
+    id: makeId('txn'),
+    orderId: order.id,
+    type: 'REFUND_BUYER',
+    recipientName: order.buyerName,
+    reference: `RFD-${Math.floor(100000 + Math.random() * 900000)}`,
+    amount: order.breakdown.totalHeld,
+    status: 'REFUNDED',
+    note: 'Chapa refund to the buyer after admin review',
+    timestamp: ts,
+  };
+  return {
+    ...order,
+    status: 'REFUNDED',
+    transactions: [...markHeldAs(order, 'REFUNDED'), refund],
+    dispute: { ...order.dispute!, resolution: 'REFUNDED', resolvedBy: adminName },
+    auditLogs: [...order.auditLogs, log(order, 'ADMIN', adminName, 'DISPUTE_REFUNDED', `Refunded ${order.breakdown.totalHeld} ETB to the buyer.`, ts)],
+    updatedAt: ts,
+  };
+}
+
+export function releaseDisputed(order: Order, adminName: string): Order {
+  guard(order, ['DISPUTED'], 'release');
+  const ts = new Date().toISOString();
+  const refBase = `TRF-${Math.floor(100000 + Math.random() * 900000)}`;
+  return {
+    ...order,
+    status: 'RELEASED',
+    transactions: [...markHeldAs(order, 'RELEASED'), ...payoutTransactions(order, refBase, ts, order.supplierName)],
+    dispute: { ...order.dispute!, resolution: 'RELEASED', resolvedBy: adminName },
+    auditLogs: [...order.auditLogs, log(order, 'ADMIN', adminName, 'DISPUTE_RELEASED', 'Admin reviewed the dispute and released the funds.', ts)],
+    updatedAt: ts,
+  };
+}
+
+export const ORDER_STEPS: { status: OrderStatus; label: string }[] = [
+  { status: 'PAID_HELD', label: 'Paid and held' },
+  { status: 'ACCEPTED', label: 'Supplier accepted' },
+  { status: 'IN_TRANSIT', label: 'On the way' },
+  { status: 'ARRIVED', label: 'At site, OTP' },
+  { status: 'RELEASED', label: 'Funds released' },
+];
+
+export function stepIndex(status: OrderStatus): number {
+  if (status === 'DISPUTED') return 3;
+  if (status === 'REFUNDED') return 4;
+  const i = ORDER_STEPS.findIndex((s) => s.status === status);
+  return i === -1 ? 0 : i;
+}
+
+export const STATUS_LABEL: Record<OrderStatus, string> = {
+  PAID_HELD: 'Paid, held',
+  ACCEPTED: 'Accepted',
+  IN_TRANSIT: 'In transit',
+  ARRIVED: 'Arrived, awaiting OTP',
+  RELEASED: 'Released',
+  DISPUTED: 'Disputed, held',
+  REFUNDED: 'Refunded',
+};

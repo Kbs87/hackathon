@@ -1,68 +1,74 @@
-import { PaymentMethod } from './types';
+import { ChapaChannel } from './types';
 
-export interface PaymentSimulationResponse {
-  success: boolean;
-  gateway: PaymentMethod;
-  txRef: string;
+// Simulated Chapa. The shapes follow Chapa's initialize/verify/transfer API so the
+// real test-mode endpoints can replace these functions later.
+
+export interface ChapaCheckoutRequest {
   amount: number;
-  currency: 'ETB';
-  customerPhone: string;
-  ussdPrompt?: string;
-  qrCodeUrl?: string;
-  paymentUrl?: string;
-  message: string;
-  settledAt: string;
+  phone: string;
+  channel: ChapaChannel;
+  purpose: string;
 }
 
-export async function simulatePaymentGateway(
-  gateway: PaymentMethod,
-  amount: number,
-  customerPhone: string,
-  purpose: string
-): Promise<PaymentSimulationResponse> {
-  const timestamp = Date.now();
-  const txRef = `TXN-${gateway.substring(0, 3)}-${timestamp.toString().slice(-6)}`;
+export interface ChapaCheckoutResult {
+  status: 'success' | 'failed';
+  txRef: string;
+  checkoutUrl: string;
+  amount: number;
+  currency: 'ETB';
+  channel: ChapaChannel;
+  message: string;
+  paidAt: string;
+}
 
-  // Simulated brief network latency
-  await new Promise((resolve) => setTimeout(resolve, 800));
+export interface ChapaTransferResult {
+  status: 'success';
+  reference: string;
+  amount: number;
+  recipientName: string;
+  bankName: string;
+}
 
-  let ussdPrompt = '';
-  let qrCodeUrl = '';
-  let paymentUrl = '';
-  let message = '';
+export const CHAPA_CHANNELS: { id: ChapaChannel; label: string; hint: string }[] = [
+  { id: 'TELEBIRR', label: 'telebirr', hint: 'USSD push to your phone' },
+  { id: 'CBE_BIRR', label: 'CBE Birr', hint: 'Commercial Bank of Ethiopia wallet' },
+  { id: 'CARD', label: 'Card', hint: 'Visa or Mastercard' },
+];
 
-  switch (gateway) {
-    case 'TELEBIRR':
-      ussdPrompt = `Telebirr USSD *127#: Enter PIN to confirm payment of ${amount} ETB to BuildLink Escrow`;
-      qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=telebirr://pay?txRef=${txRef}&amount=${amount}`;
-      paymentUrl = `https://telebirr.et/pay?ref=${txRef}`;
-      message = `Telebirr payment request sent to ${customerPhone}. Deposit secured in BuildLink Escrow Vault.`;
-      break;
+export function newTxRef(): string {
+  return `BL-CHAPA-${Date.now().toString().slice(-8)}`;
+}
 
-    case 'CHAPA':
-      paymentUrl = `https://checkout.chapa.co/checkout/web/mock-${txRef}`;
-      qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=chapa://checkout/${txRef}`;
-      message = `Chapa multi-channel transaction processed successfully. Bank/Wallet authorization granted.`;
-      break;
+export function validateCheckout(req: Partial<ChapaCheckoutRequest>): string | null {
+  if (!req.amount || req.amount <= 0) return 'Amount must be greater than zero.';
+  if (!req.phone || !/^\+251[79]\d{8}$/.test(req.phone)) return 'Enter a valid Ethiopian phone number.';
+  if (!req.channel || !CHAPA_CHANNELS.some((c) => c.id === req.channel)) return 'Choose a payment channel.';
+  return null;
+}
 
-    case 'CBE_BIRR':
-      ussdPrompt = `CBE Birr: Authenticate debit of ${amount} ETB to BuildLink Escrow Account`;
-      qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=cbebirr://pay?ref=${txRef}&amount=${amount}`;
-      message = `Commercial Bank of Ethiopia (CBE Birr) confirmation received. Reference: ${txRef}.`;
-      break;
-  }
-
+export async function simulateChapaCheckout(req: ChapaCheckoutRequest): Promise<ChapaCheckoutResult> {
+  const error = validateCheckout(req);
+  if (error) throw new Error(error);
+  await new Promise((r) => setTimeout(r, 900));
+  const txRef = newTxRef();
   return {
-    success: true,
-    gateway,
+    status: 'success',
     txRef,
-    amount,
+    checkoutUrl: `https://checkout.chapa.co/checkout/payment/${txRef}`,
+    amount: req.amount,
     currency: 'ETB',
-    customerPhone,
-    ussdPrompt,
-    qrCodeUrl,
-    paymentUrl,
-    message,
-    settledAt: new Date().toISOString()
+    channel: req.channel,
+    message: `Payment of ${req.amount} ETB received. BuildLink holds it until the delivery OTP is confirmed.`,
+    paidAt: new Date().toISOString(),
+  };
+}
+
+export function simulateChapaTransfer(amount: number, recipientName: string, bankName: string): ChapaTransferResult {
+  return {
+    status: 'success',
+    reference: `TRF-${Math.floor(100000 + Math.random() * 900000)}`,
+    amount,
+    recipientName,
+    bankName,
   };
 }

@@ -1,35 +1,31 @@
 import { NextResponse } from 'next/server';
-import { verifyDeliveryOTP } from '@/lib/escrow-engine';
-import { INITIAL_DEMO_ORDER } from '@/lib/mock-data';
+import { verifyOtpAndRelease } from '@/lib/escrow-engine';
+import { Order } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
+// Stateless check: the client sends the order and the OTP, the server returns the released order.
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { orderId = 'order-demo-101', otpCode = '' } = body;
-
-    const result = verifyDeliveryOTP(INITIAL_DEMO_ORDER, otpCode);
-
-    if (!result.success) {
-      return NextResponse.json({
-        success: false,
-        message: result.message
-      }, { status: 400 });
+    const { order, otpCode = '' } = (await request.json()) as { order: Order; otpCode: string };
+    if (!order) {
+      return NextResponse.json({ success: false, message: 'Order is required.' }, { status: 400 });
     }
-
+    const result = verifyOtpAndRelease(order, otpCode);
+    if (!result.success || !result.order) {
+      return NextResponse.json({ success: false, message: result.message }, { status: 400 });
+    }
     return NextResponse.json({
       success: true,
       message: result.message,
-      order: result.updatedOrder,
-      splitPayouts: {
-        supplier: result.updatedOrder?.breakdown.supplierPayout,
-        driverFinalBalance: result.updatedOrder?.breakdown.driverFinalPayoutAmount,
-        laborCrew: result.updatedOrder?.breakdown.laborCrewPayout,
-        platformTreasury: result.updatedOrder?.breakdown.platformTreasuryTotal
-      }
+      order: result.order,
+      payouts: {
+        supplier: result.order.breakdown.supplierPayout,
+        agent: result.order.breakdown.agentPayout,
+        platformFee: result.order.breakdown.platformFee,
+      },
     });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+  } catch (e: any) {
+    return NextResponse.json({ success: false, message: e?.message || 'Error' }, { status: 500 });
   }
 }

@@ -1,438 +1,775 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { 
-  Role, 
-  ProductItem, 
-  TruckVehicle, 
-  LaborCrewTeam, 
-  CartItem, 
-  ActiveOrder, 
-  AddisLocation, 
-  PaymentMethod,
-  UserProfile
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState, ReactNode } from 'react';
+import {
+  AgentProfile,
+  AppNotification,
+  AuditLog,
+  CartItem,
+  ChapaChannel,
+  Order,
+  Role,
+  SupplierListing,
+  SupplierProfile,
+  UserAccount,
+  Worker,
 } from './types';
-import { 
-  MOCK_USERS, 
-  MOCK_PRODUCTS, 
-  MOCK_TRUCKS, 
-  MOCK_LABOR_CREWS, 
-  ADDIS_LOCATIONS, 
-  INITIAL_DEMO_ORDER 
-} from './mock-data';
-import { calculateDistanceKm } from './utils';
-import { calculateFreightFee } from './virtual-tara';
-import { 
-  calculateEscrowBreakdown, 
-  generate4DigitOTP, 
-  lockOrderDeposit, 
-  dispatchOrderToTransit, 
-  markTruckArrivedAtSite, 
-  verifyDeliveryOTP 
+import { buildSeedState } from './seed';
+import { hashPassword, homePathFor } from './auth';
+import {
+  acceptOrder as engineAccept,
+  assignWorkers as engineAssign,
+  holdPayment,
+  makeId,
+  markArrived as engineArrived,
+  markCrewOnSite as engineCrewOnSite,
+  refundOrder as engineRefund,
+  rejectDelivery as engineReject,
+  releaseDisputed as engineReleaseDisputed,
+  startDelivery as engineStart,
+  verifyOtpAndRelease,
 } from './escrow-engine';
-import { simulatePaymentGateway } from './payment-gateways';
+import { simulateChapaCheckout } from './payment-gateways';
+import { SupplierQuote } from './quotes';
+import { agentRiskFlags, digitsOnly, normalizePhone, supplierRiskFlags } from './verification';
+import { SEED_LISTINGS, SEED_USERS, getMaterial } from './mock-data';
 
-export interface AppNotification {
-  id: string;
-  title: string;
-  body: string;
-  type: 'TELEBIRR' | 'CHAPA' | 'CBE_BIRR' | 'SMS_OTP' | 'DISPATCH' | 'ESCROW_PAYOUT';
-  timestamp: string;
+const STORAGE_KEY = 'buildlink-state-v2';
+const STATE_VERSION = 3;
+
+/** Materials that existed in version 2 saves; anything else is new catalog stock to merge in */
+const V2_MATERIALS = new Set(['CEMENT_OPC_425', 'CEMENT_PPC_325', 'SAND_RIVER', 'AGGREGATE_02', 'REBAR_12', 'REBAR_16', 'BLOCK_15', 'BLOCK_20']);
+
+function migrateV2(s: PersistedState): PersistedState {
+  const have = new Set(s.listings.map((l) => l.id));
+  const added = SEED_LISTINGS.filter((l) => !V2_MATERIALS.has(l.materialKey) && !have.has(l.id) && s.users.some((u) => u.id === l.supplierId));
+  const users = s.users.map((u) => {
+    const seed = SEED_USERS.find((x) => x.id === u.id);
+    if (!seed?.supplier || !u.supplier) return u;
+    return { ...u, supplier: { ...u.supplier, categories: Array.from(new Set([...u.supplier.categories, ...seed.supplier.categories])) } };
+  });
+  return { ...s, version: STATE_VERSION, users, listings: [...s.listings, ...added.map((l) => ({ ...l }))] };
+}
+
+const OPEN_ORDER: Order['status'][] = ['PAID_HELD', 'ACCEPTED', 'IN_TRANSIT', 'ARRIVED', 'DISPUTED'];
+
+/** Worker id to the order number they are currently booked on */
+export function busyWorkers(orders: Order[], agentId: string): Map<string, string> {
+  const map = new Map<string, string>();
+  orders.forEach((o) => {
+    if (o.labor?.agentId !== agentId || !OPEN_ORDER.includes(o.status)) return;
+    o.labor.assignedWorkerIds.forEach((id) => map.set(id, o.orderNumber));
+  });
+  return map;
+}
+
+export interface SupplierSettings {
+  baseDeliveryFee: number;
+  ratePerKm: number;
+  truck: SupplierProfile['truck'];
+  yardLocationId: string;
+}
+
+export interface RegistrationDraft {
+  role: 'BUYER' | 'SUPPLIER' | 'AGENT';
+  name: string;
+  phone: string;       // normalized
+  password: string;
+  phoneVerified: boolean;
+}
+
+interface PersistedState {
+  version: 2 | 3;
+  users: UserAccount[];
+  listings: SupplierListing[];
+  cart: CartItem[];
+  orders: Order[];
+  systemLogs: AuditLog[];
+  notifications: AppNotification[];
+  sessionUserId: string | null;
+  siteLocationId: string;
+  siteAddress: string;
+}
+
+export interface PlaceOrderInput {
+  quote: SupplierQuote;
+  labor?: { agentId: string; workers: number };
+  channel: ChapaChannel;
+  phone: string;
 }
 
 interface BuildLinkContextType {
-  // Current Active Persona
-  currentRole: Role;
-  currentUser: UserProfile;
-  setRole: (role: Role) => void;
-
-  // Materials Catalog & Marketplace State
-  products: ProductItem[];
+  ready: boolean;
+  users: UserAccount[];
+  currentUser: UserAccount | null;
+  listings: SupplierListing[];
   cart: CartItem[];
-  addToCart: (product: ProductItem, quantity?: number) => void;
-  removeFromCart: (productId: string) => void;
-  updateCartQuantity: (productId: string, quantity: number) => void;
-  clearCart: () => void;
-
-  // Logistics & Construction Site Destination
-  selectedLocation: AddisLocation;
-  deliverySiteAddress: string;
-  setDeliveryDestination: (location: AddisLocation, address?: string) => void;
-  
-  // Selected Freight & Labor
-  selectedTruck: TruckVehicle | null;
-  selectedLaborCrew: LaborCrewTeam | null;
-  setSelectedTruck: (truck: TruckVehicle | null) => void;
-  setSelectedLaborCrew: (crew: LaborCrewTeam | null) => void;
-
-  // All Trucks & Crews
-  trucks: TruckVehicle[];
-  laborCrews: LaborCrewTeam[];
-
-  // Active Orders & Escrow Pipeline
-  activeOrder: ActiveOrder;
-  orders: ActiveOrder[];
-  setActiveOrder: (order: ActiveOrder) => void;
-
-  // Escrow State Machine Operations
-  placeOrderAndPayDeposit: (paymentMethod: PaymentMethod) => Promise<{ success: boolean; orderId: string; txRef: string }>;
-  dispatchActiveOrder: () => void;
-  markTruckArrived: () => void;
-  verifySiteOtp: (otp: string) => { success: boolean; message: string };
-
-  // Supplier & Driver CRUD Actions
-  addNewProduct: (product: Omit<ProductItem, 'id' | 'supplierId' | 'supplierName' | 'supplierPhone'>) => void;
-  updateProduct: (productId: string, price: number, stock: number) => void;
-  updateTruckStatus: (truckId: string, status: 'IDLE' | 'ASSIGNED' | 'IN_TRANSIT' | 'OFFLINE') => void;
-
-  // Notifications Queue
+  orders: Order[];
+  systemLogs: AuditLog[];
   notifications: AppNotification[];
+  siteLocationId: string;
+  siteAddress: string;
+  setSite: (locationId: string, address?: string) => void;
+
+  // Auth
+  login: (phone: string, password: string) => Promise<{ ok: boolean; error?: string; redirect?: string }>;
+  loginAs: (userId: string) => string;
+  logout: () => void;
+  updateProfile: (patch: { name?: string; companyName?: string; subCity?: string }) => void;
+  changePassword: (current: string, next: string) => Promise<{ ok: boolean; error?: string }>;
+  isPhoneTaken: (phone: string) => boolean;
+  isTinTaken: (tin: string, excludeUserId?: string) => boolean;
+  isFinTaken: (fin: string, excludeUserId?: string) => boolean;
+  registrationDraft: RegistrationDraft | null;
+  setRegistrationDraft: (d: RegistrationDraft | null) => void;
+  registerBuyer: (d: RegistrationDraft, extra: { companyName?: string; subCity?: string }) => Promise<UserAccount>;
+  registerSupplier: (d: RegistrationDraft, profile: SupplierProfile) => Promise<UserAccount>;
+  registerAgent: (d: RegistrationDraft, profile: AgentProfile) => Promise<UserAccount>;
+  resubmitSupplier: (profile: SupplierProfile) => void;
+  resubmitAgent: (profile: AgentProfile) => void;
+
+  // Admin
+  approveUser: (userId: string) => void;
+  rejectUser: (userId: string, reason: string) => void;
+  refundOrder: (orderId: string) => void;
+  releaseDisputed: (orderId: string) => void;
+  setUserSuspended: (userId: string, suspended: boolean, reason?: string) => void;
+  adminRemoveListing: (listingId: string, reason: string) => void;
+
+  // Buyer
+  addToCart: (materialKey: string, quantity: number) => void;
+  addManyToCart: (lines: CartItem[]) => void;
+  setCartQty: (materialKey: string, quantity: number) => void;
+  removeFromCart: (materialKey: string) => void;
+  clearCart: () => void;
+  placeOrder: (input: PlaceOrderInput) => Promise<Order>;
+  verifyOtp: (orderId: string, otp: string) => { success: boolean; message: string };
+  rejectDelivery: (orderId: string, reason: string) => void;
+
+  // Supplier
+  upsertListing: (materialKey: string, pricePerUnit: number, inStockQty: number, minOrderQty: number) => void;
+  removeListing: (listingId: string) => void;
+  updateSupplierSettings: (s: SupplierSettings) => void;
+  acceptOrder: (orderId: string) => void;
+  startDelivery: (orderId: string) => void;
+  markArrived: (orderId: string) => void;
+
+  // Agent
+  assignWorkers: (orderId: string, workerIds: string[]) => void;
+  markCrewOnSite: (orderId: string) => void;
+  addWorker: (worker: Omit<Worker, 'id'>) => void;
+  updateWorker: (workerId: string, patch: Omit<Worker, 'id'>) => void;
+  removeWorker: (workerId: string) => { ok: boolean; error?: string };
+  updateAgentSettings: (s: { dailyRatePerWorker: number; areaLocationId: string }) => void;
+
+  addNotification: (n: Omit<AppNotification, 'id' | 'timestamp'>) => void;
   dismissNotification: (id: string) => void;
-  
-  // Quick Reset
-  resetDemoData: () => void;
+  resetDemoData: () => Promise<void>;
 }
 
 const BuildLinkContext = createContext<BuildLinkContextType | undefined>(undefined);
 
+function nowIso() {
+  return new Date().toISOString();
+}
+
 export function BuildLinkProvider({ children }: { children: ReactNode }) {
-  const [currentRole, setRoleState] = useState<Role>('BUYER');
-  const [products, setProducts] = useState<ProductItem[]>(MOCK_PRODUCTS);
-  const [trucks, setTrucks] = useState<TruckVehicle[]>(MOCK_TRUCKS);
-  const [laborCrews, setLaborCrews] = useState<LaborCrewTeam[]>(MOCK_LABOR_CREWS);
-  
-  // Default Cart initialized with realistic materials
-  const [cart, setCart] = useState<CartItem[]>([
-    { product: MOCK_PRODUCTS[0], quantity: 100 }, // 100 Quintals Dangote Cement
-  ]);
+  const [ready, setReady] = useState(false);
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [listings, setListings] = useState<SupplierListing[]>([]);
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [systemLogs, setSystemLogs] = useState<AuditLog[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [siteLocationId, setSiteLocationId] = useState('loc-bole');
+  const [siteAddress, setSiteAddress] = useState('Bole Bulbula, Site 4 (G+7 tower)');
+  const [registrationDraft, setRegistrationDraft] = useState<RegistrationDraft | null>(null);
 
-  const [selectedLocation, setSelectedLocation] = useState<AddisLocation>(ADDIS_LOCATIONS[0]); // Bole
-  const [deliverySiteAddress, setDeliverySiteAddress] = useState<string>('Bole Bulbula Site 4 Commercial Tower G+7');
-  
-  const [selectedTruck, setSelectedTruck] = useState<TruckVehicle | null>(MOCK_TRUCKS[0]); // Isuzu FSR 7T
-  const [selectedLaborCrew, setSelectedLaborCrew] = useState<LaborCrewTeam | null>(MOCK_LABOR_CREWS[0]); // 4-man crew
+  const ordersRef = useRef<Order[]>([]);
+  ordersRef.current = orders;
 
-  const [orders, setOrders] = useState<ActiveOrder[]>([INITIAL_DEMO_ORDER]);
-  const [activeOrder, setActiveOrder] = useState<ActiveOrder>(INITIAL_DEMO_ORDER);
+  const applySeed = useCallback(async (keepSessionId: string | null) => {
+    const seed = await buildSeedState();
+    setUsers(seed.users);
+    setListings(seed.listings);
+    setOrders(seed.orders);
+    setSystemLogs(seed.systemLogs);
+    setCart([]);
+    setNotifications([]);
+    setSiteLocationId('loc-bole');
+    setSiteAddress('Bole Bulbula, Site 4 (G+7 tower)');
+    setSessionUserId(keepSessionId && seed.users.some((u) => u.id === keepSessionId) ? keepSessionId : null);
+  }, []);
 
-  const [notifications, setNotifications] = useState<AppNotification[]>([
-    {
-      id: 'notif-init-1',
-      title: 'Telebirr Escrow Confirmed',
-      body: 'Deposit of 24,595.20 ETB locked in Escrow Vault for Order #BL-AA-2026-101.',
-      type: 'TELEBIRR',
-      timestamp: 'Just now'
-    },
-    {
-      id: 'notif-init-2',
-      title: 'Driver Fuel Advance Disbursed',
-      body: 'ETB 1,488.00 sent to Getachew Bekele (Isuzu FSR).',
-      type: 'DISPATCH',
-      timestamp: 'Just now'
-    },
-    {
-      id: 'notif-init-3',
-      title: 'Site Manager OTP Generated',
-      body: 'Your 4-Digit Verification OTP is: 7492. Share with driver only upon material inspection at site gate.',
-      type: 'SMS_OTP',
-      timestamp: 'Just now'
-    }
-  ]);
-
-  const currentUser = MOCK_USERS[currentRole] || MOCK_USERS.BUYER;
-
-  const setRole = (role: Role) => {
-    setRoleState(role);
-  };
-
-  const addNotification = (notif: Omit<AppNotification, 'id' | 'timestamp'>) => {
-    const newNotif: AppNotification = {
-      ...notif,
-      id: `notif-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-    setNotifications((prev) => [newNotif, ...prev.slice(0, 7)]);
-  };
-
-  const dismissNotification = (id: string) => {
-    setNotifications((prev) => prev.filter((n) => n.id !== id));
-  };
-
-  // Cart operations
-  const addToCart = (product: ProductItem, quantity: number = 1) => {
-    setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
-      if (existing) {
-        return prev.map((item) =>
-          item.product.id === product.id
-            ? { ...item, quantity: item.quantity + quantity }
-            : item
-        );
+  useEffect(() => {
+    (async () => {
+      try {
+        const raw = typeof window !== 'undefined' ? window.localStorage.getItem(STORAGE_KEY) : null;
+        if (raw) {
+          let s = JSON.parse(raw) as PersistedState;
+          if (s.version === 2 && Array.isArray(s.users) && Array.isArray(s.listings)) s = migrateV2(s);
+          if (s.version === STATE_VERSION && Array.isArray(s.users) && s.users.length) {
+            setUsers(s.users);
+            setListings(s.listings || []);
+            setCart(s.cart || []);
+            setOrders(s.orders || []);
+            setSystemLogs(s.systemLogs || []);
+            setNotifications(s.notifications || []);
+            setSessionUserId(s.sessionUserId || null);
+            setSiteLocationId(s.siteLocationId || 'loc-bole');
+            setSiteAddress(s.siteAddress || '');
+            setReady(true);
+            return;
+          }
+        }
+      } catch {
+        // Corrupt storage: fall through to a fresh seed
       }
-      return [...prev, { product, quantity }];
+      await applySeed(null);
+      setReady(true);
+    })();
+  }, [applySeed]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const state: PersistedState = {
+      version: STATE_VERSION,
+      users,
+      listings,
+      cart,
+      orders,
+      systemLogs,
+      notifications,
+      sessionUserId,
+      siteLocationId,
+      siteAddress,
+    };
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Storage full (large document previews); state still lives in memory
+    }
+  }, [ready, users, listings, cart, orders, systemLogs, notifications, sessionUserId, siteLocationId, siteAddress]);
+
+  const sessionUser = users.find((u) => u.id === sessionUserId) || null;
+  const currentUser = sessionUser && !sessionUser.suspended ? sessionUser : null;
+
+  const addNotification = useCallback((n: Omit<AppNotification, 'id' | 'timestamp'>) => {
+    setNotifications((prev) => [
+      { ...n, id: makeId('notif'), timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) },
+      ...prev.slice(0, 29),
+    ]);
+  }, []);
+
+  const dismissNotification = (id: string) => setNotifications((prev) => prev.filter((n) => n.id !== id));
+
+  const addSystemLog = (entry: Omit<AuditLog, 'id' | 'timestamp'>) => {
+    setSystemLogs((prev) => [{ ...entry, id: makeId('log'), timestamp: nowIso() }, ...prev]);
+  };
+
+  const updateUser = (id: string, patch: (u: UserAccount) => UserAccount) => {
+    setUsers((prev) => prev.map((u) => (u.id === id ? patch(u) : u)));
+  };
+
+  const updateOrder = (orderId: string, fn: (o: Order) => Order) => {
+    const existing = ordersRef.current.find((o) => o.id === orderId);
+    if (!existing) return null;
+    try {
+      const next = fn(existing);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? next : o)));
+      return next;
+    } catch (e: any) {
+      addNotification({ title: 'Action not allowed', body: e?.message || 'Error', type: 'SYSTEM', audience: 'ALL' });
+      return null;
+    }
+  };
+
+  // ---------- Auth ----------
+  const login = async (phoneInput: string, password: string) => {
+    const phone = normalizePhone(phoneInput);
+    if (!phone) return { ok: false, error: 'Enter a valid Ethiopian phone number.' };
+    const user = users.find((u) => u.phone === phone);
+    if (!user) return { ok: false, error: 'No account with this phone number. Register first.' };
+    const hash = await hashPassword(phone, password);
+    if (hash !== user.passwordHash) return { ok: false, error: 'Wrong password.' };
+    if (user.suspended) return { ok: false, error: `This account is suspended${user.suspendReason ? `: ${user.suspendReason}` : ''}. Contact BuildLink support.` };
+    setSessionUserId(user.id);
+    return { ok: true, redirect: homePathFor(user) };
+  };
+
+  const loginAs = (userId: string) => {
+    const user = users.find((u) => u.id === userId);
+    setSessionUserId(user ? user.id : null);
+    return homePathFor(user);
+  };
+
+  const logout = () => {
+    setSessionUserId(null);
+    setCart([]);
+  };
+
+  const updateProfile = (patch: { name?: string; companyName?: string; subCity?: string }) => {
+    if (!currentUser) return;
+    const name = patch.name?.trim();
+    updateUser(currentUser.id, (u) => ({
+      ...u,
+      name: name || u.name,
+      companyName: patch.companyName !== undefined ? patch.companyName.trim() || undefined : u.companyName,
+      subCity: patch.subCity !== undefined ? patch.subCity || undefined : u.subCity,
+    }));
+    addNotification({ title: 'Profile updated', body: 'Your account details were saved.', type: 'SYSTEM', audience: currentUser.role });
+  };
+
+  const changePassword = async (current: string, next: string) => {
+    if (!currentUser) return { ok: false, error: 'Log in first.' };
+    if ((await hashPassword(currentUser.phone, current)) !== currentUser.passwordHash) return { ok: false, error: 'Current password is wrong.' };
+    if (next.length < 6) return { ok: false, error: 'Use at least 6 characters.' };
+    const passwordHash = await hashPassword(currentUser.phone, next);
+    updateUser(currentUser.id, (u) => ({ ...u, passwordHash }));
+    addSystemLog({ userId: currentUser.id, actorRole: currentUser.role, actorName: currentUser.name, action: 'PASSWORD_CHANGED', details: `${currentUser.name} changed their password.` });
+    return { ok: true };
+  };
+
+  const isPhoneTaken = (phone: string) => {
+    const p = normalizePhone(phone);
+    return !!p && users.some((u) => u.phone === p);
+  };
+  const isTinTaken = (tin: string, excludeUserId?: string) =>
+    users.some((u) => u.id !== excludeUserId && u.supplier?.tin === digitsOnly(tin));
+  const isFinTaken = (fin: string, excludeUserId?: string) =>
+    users.some(
+      (u) => u.id !== excludeUserId && (u.supplier?.faydaFin === digitsOnly(fin) || u.agent?.faydaFin === digitsOnly(fin))
+    );
+
+  const createAccount = async (d: RegistrationDraft, fields: Partial<UserAccount>): Promise<UserAccount> => {
+    if (isPhoneTaken(d.phone)) throw new Error('This phone number is already registered.');
+    const ts = nowIso();
+    const user: UserAccount = {
+      id: makeId('user'),
+      name: d.name.trim(),
+      phone: d.phone,
+      passwordHash: await hashPassword(d.phone, d.password),
+      role: d.role,
+      verificationStatus: d.role === 'BUYER' ? 'NOT_REQUIRED' : 'PENDING_VERIFICATION',
+      rating: 0,
+      createdAt: ts,
+      ...fields,
+    };
+    setUsers((prev) => [...prev, user]);
+    setSessionUserId(user.id);
+    setRegistrationDraft(null);
+    return user;
+  };
+
+  const registerBuyer = async (d: RegistrationDraft, extra: { companyName?: string; subCity?: string }) => {
+    const user = await createAccount(d, { companyName: extra.companyName || undefined, subCity: extra.subCity || undefined });
+    addSystemLog({ userId: user.id, actorRole: 'BUYER', actorName: user.name, action: 'BUYER_REGISTERED', details: `Buyer ${user.name} registered with a verified phone.` });
+    addNotification({ title: 'Welcome to BuildLink', body: `Hi ${user.name}, your buyer account is active.`, type: 'SYSTEM', audience: 'BUYER' });
+    return user;
+  };
+
+  const registerSupplier = async (d: RegistrationDraft, profile: SupplierProfile) => {
+    if (isTinTaken(profile.tin)) throw new Error('This TIN is already registered to another supplier.');
+    if (isFinTaken(profile.faydaFin)) throw new Error('This Fayda FIN is already used by another account.');
+    const withFlags = { ...profile, riskFlags: supplierRiskFlags(profile, d.name) };
+    const user = await createAccount(d, { companyName: profile.businessName, supplier: withFlags, submittedAt: nowIso() });
+    addSystemLog({
+      userId: user.id,
+      actorRole: 'SUPPLIER',
+      actorName: user.name,
+      action: 'VERIFICATION_SUBMITTED',
+      details: `${profile.businessName} submitted TIN ${profile.tin}, license ${profile.tradeLicenseNumber}, Fayda eKYC and bank details.`,
+    });
+    addNotification({ title: 'New supplier to verify', body: `${profile.businessName} is waiting in the verification queue.`, type: 'VERIFICATION', audience: 'ADMIN' });
+    return user;
+  };
+
+  const registerAgent = async (d: RegistrationDraft, profile: AgentProfile) => {
+    if (isFinTaken(profile.faydaFin)) throw new Error('This Fayda FIN is already used by another account.');
+    const withFlags = { ...profile, riskFlags: agentRiskFlags(profile, d.name) };
+    const user = await createAccount(d, { agent: withFlags, submittedAt: nowIso() });
+    addSystemLog({ userId: user.id, actorRole: 'AGENT', actorName: user.name, action: 'VERIFICATION_SUBMITTED', details: `Agent ${user.name} submitted Fayda eKYC.` });
+    addNotification({ title: 'New agent to verify', body: `${user.name} is waiting in the verification queue.`, type: 'VERIFICATION', audience: 'ADMIN' });
+    return user;
+  };
+
+  const resubmitSupplier = (profile: SupplierProfile) => {
+    if (!currentUser) return;
+    const flags = supplierRiskFlags(profile, currentUser.name);
+    updateUser(currentUser.id, (u) => ({
+      ...u,
+      companyName: profile.businessName,
+      supplier: { ...profile, riskFlags: flags },
+      verificationStatus: 'PENDING_VERIFICATION',
+      rejectReason: undefined,
+      submittedAt: nowIso(),
+    }));
+    addSystemLog({ userId: currentUser.id, actorRole: 'SUPPLIER', actorName: currentUser.name, action: 'VERIFICATION_RESUBMITTED', details: `${profile.businessName} corrected and resubmitted documents.` });
+    addNotification({ title: 'Supplier resubmitted', body: `${profile.businessName} resubmitted for verification.`, type: 'VERIFICATION', audience: 'ADMIN' });
+  };
+
+  const resubmitAgent = (profile: AgentProfile) => {
+    if (!currentUser) return;
+    updateUser(currentUser.id, (u) => ({
+      ...u,
+      agent: { ...profile, riskFlags: agentRiskFlags(profile, u.name) },
+      verificationStatus: 'PENDING_VERIFICATION',
+      rejectReason: undefined,
+      submittedAt: nowIso(),
+    }));
+    addSystemLog({ userId: currentUser.id, actorRole: 'AGENT', actorName: currentUser.name, action: 'VERIFICATION_RESUBMITTED', details: 'Agent resubmitted Fayda details.' });
+  };
+
+  // ---------- Admin ----------
+  const adminName = () => currentUser?.name || 'Admin';
+
+  const approveUser = (userId: string) => {
+    const target = users.find((u) => u.id === userId);
+    if (!target) return;
+    updateUser(userId, (u) => ({ ...u, verificationStatus: 'VERIFIED', rejectReason: undefined, reviewedBy: adminName(), reviewedAt: nowIso(), rating: u.rating || 5 }));
+    addSystemLog({ userId, actorRole: 'ADMIN', actorName: adminName(), action: 'VERIFICATION_APPROVED', details: `Approved ${target.companyName || target.name} (${target.role}).` });
+    addNotification({
+      title: 'Account verified',
+      body: `${target.companyName || target.name} is verified and can now ${target.role === 'SUPPLIER' ? 'list products and receive orders' : 'receive labor requests'}.`,
+      type: 'VERIFICATION',
+      audience: target.role,
     });
   };
 
-  const removeFromCart = (productId: string) => {
-    setCart((prev) => prev.filter((item) => item.product.id !== productId));
+  const rejectUser = (userId: string, reason: string) => {
+    const target = users.find((u) => u.id === userId);
+    if (!target) return;
+    updateUser(userId, (u) => ({ ...u, verificationStatus: 'REJECTED', rejectReason: reason, reviewedBy: adminName(), reviewedAt: nowIso() }));
+    addSystemLog({ userId, actorRole: 'ADMIN', actorName: adminName(), action: 'VERIFICATION_REJECTED', details: `Rejected ${target.companyName || target.name}: ${reason}` });
+    addNotification({ title: 'Verification rejected', body: `Reason: ${reason}. Fix the details and resubmit.`, type: 'VERIFICATION', audience: target.role });
   };
 
-  const updateCartQuantity = (productId: string, quantity: number) => {
-    if (quantity <= 0) {
-      removeFromCart(productId);
-      return;
-    }
-    setCart((prev) =>
-      prev.map((item) =>
-        item.product.id === productId ? { ...item, quantity } : item
-      )
-    );
+  const refundOrder = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineRefund(x, adminName()));
+    if (o) addNotification({ title: 'Refund sent', body: `${o.breakdown.totalHeld} ETB refunded to ${o.buyerName} for ${o.orderNumber}.`, type: 'PAYOUT', audience: 'ALL' });
   };
 
+  const releaseDisputed = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineReleaseDisputed(x, adminName()));
+    if (o) addNotification({ title: 'Disputed funds released', body: `${o.orderNumber}: funds released to ${o.supplierName}.`, type: 'PAYOUT', audience: 'ALL' });
+  };
+
+  const setUserSuspended = (userId: string, suspended: boolean, reason?: string) => {
+    const target = users.find((u) => u.id === userId);
+    if (!target || target.role === 'ADMIN') return;
+    updateUser(userId, (u) => ({ ...u, suspended, suspendReason: suspended ? reason || undefined : undefined }));
+    const who = target.companyName || target.name;
+    addSystemLog({
+      userId,
+      actorRole: 'ADMIN',
+      actorName: adminName(),
+      action: suspended ? 'ACCOUNT_SUSPENDED' : 'ACCOUNT_REACTIVATED',
+      details: suspended ? `Suspended ${who} (${target.role})${reason ? `: ${reason}` : ''}.` : `Reactivated ${who} (${target.role}).`,
+    });
+    addNotification({
+      title: suspended ? 'Account suspended' : 'Account reactivated',
+      body: suspended
+        ? `${who} is suspended${target.role === 'SUPPLIER' ? ' and its listings are hidden from buyers' : ''}.`
+        : `${who} can log in again.`,
+      type: 'SYSTEM',
+      audience: 'ADMIN',
+    });
+  };
+
+  const adminRemoveListing = (listingId: string, reason: string) => {
+    const l = listings.find((x) => x.id === listingId);
+    if (!l) return;
+    const supplier = users.find((u) => u.id === l.supplierId);
+    setListings((prev) => prev.filter((x) => x.id !== listingId));
+    addSystemLog({
+      userId: l.supplierId,
+      actorRole: 'ADMIN',
+      actorName: adminName(),
+      action: 'LISTING_REMOVED',
+      details: `Removed ${getMaterial(l.materialKey).name} from ${supplier?.companyName || 'supplier'}: ${reason}`,
+    });
+    addNotification({ title: 'Listing removed by admin', body: `${getMaterial(l.materialKey).name}: ${reason}`, type: 'SYSTEM', audience: 'SUPPLIER' });
+  };
+
+  // ---------- Buyer ----------
+  const addToCart = (materialKey: string, quantity: number) => {
+    if (quantity <= 0) return;
+    setCart((prev) => {
+      const found = prev.find((c) => c.materialKey === materialKey);
+      if (found) return prev.map((c) => (c.materialKey === materialKey ? { ...c, quantity: c.quantity + quantity } : c));
+      return [...prev, { materialKey, quantity }];
+    });
+  };
+  const addManyToCart = (lines: CartItem[]) => lines.forEach((l) => addToCart(l.materialKey, l.quantity));
+  const setCartQty = (materialKey: string, quantity: number) => {
+    if (quantity <= 0) return removeFromCart(materialKey);
+    setCart((prev) => prev.map((c) => (c.materialKey === materialKey ? { ...c, quantity } : c)));
+  };
+  const removeFromCart = (materialKey: string) => setCart((prev) => prev.filter((c) => c.materialKey !== materialKey));
   const clearCart = () => setCart([]);
 
-  const setDeliveryDestination = (location: AddisLocation, address?: string) => {
-    setSelectedLocation(location);
-    if (address) {
-      setDeliverySiteAddress(address);
-    }
+  const setSite = (locationId: string, address?: string) => {
+    setSiteLocationId(locationId);
+    if (address !== undefined) setSiteAddress(address);
   };
 
-  // Escrow Engine: Order Placement & 20% Deposit Lock
-  const placeOrderAndPayDeposit = async (paymentMethod: PaymentMethod) => {
-    const materialCost = cart.reduce((acc, item) => acc + item.product.pricePerUnit * item.quantity, 0);
-    
-    // Distance from Gotera central depot to chosen location
-    const distanceKm = calculateDistanceKm(8.9892, 38.7521, selectedLocation.lat, selectedLocation.lng);
-    
-    // Freight calculation
-    const freightResult = selectedTruck 
-      ? calculateFreightFee(selectedTruck, distanceKm)
-      : { baseLoadingFee: 1500, distanceFee: distanceKm * 120, totalFreightFee: 1500 + distanceKm * 120 };
-    const freightCost = freightResult.totalFreightFee;
+  const placeOrder = async ({ quote, labor, channel, phone }: PlaceOrderInput) => {
+    if (!currentUser) throw new Error('Log in first.');
+    if (!quote.canFulfill) throw new Error('This supplier cannot supply the whole cart.');
+    const agent = labor ? users.find((u) => u.id === labor.agentId && u.verificationStatus === 'VERIFIED') : undefined;
+    const laborCost = agent && labor ? agent.agent!.dailyRatePerWorker * labor.workers : 0;
+    const amount = quote.total + laborCost;
+    const purpose = `BuildLink order from ${quote.supplier.supplier!.businessName}`;
 
-    // Labor calculation
-    const laborCost = selectedLaborCrew
-      ? selectedLaborCrew.teamSize * selectedLaborCrew.dailyRatePerPerson
-      : 2000;
-
-    const breakdown = calculateEscrowBreakdown(materialCost, freightCost, laborCost);
-    const otpCode = generate4DigitOTP();
-    const orderNum = `BL-AA-2026-${Math.floor(100 + Math.random() * 900)}`;
-    const now = new Date().toISOString();
-
-    // Call mock payment gateway
-    const paymentResult = await simulatePaymentGateway(
-      paymentMethod,
-      breakdown.deposit20Amount,
-      currentUser.phone,
-      `20% Escrow Down-Payment for ${orderNum}`
-    );
-
-    const initialOrder: ActiveOrder = {
-      id: `order-${Date.now()}`,
-      orderNumber: orderNum,
-      buyer: MOCK_USERS.BUYER,
-      supplier: MOCK_USERS.SUPPLIER,
-      truck: selectedTruck || MOCK_TRUCKS[0],
-      driver: selectedTruck?.driverId === MOCK_USERS.DRIVER.id ? MOCK_USERS.DRIVER : {
-        ...MOCK_USERS.DRIVER,
-        name: selectedTruck?.driverName || 'Getachew Bekele',
-        phone: selectedTruck?.driverPhone || '+251 913 902 814'
-      },
-      laborCrew: selectedLaborCrew || MOCK_LABOR_CREWS[0],
-      deliverySubCity: selectedLocation.name.split(' ')[0],
-      deliverySiteAddress: deliverySiteAddress || `${selectedLocation.name} Construction Site Gate 1`,
-      deliveryLat: selectedLocation.lat,
-      deliveryLng: selectedLocation.lng,
-      distanceKm,
-      items: cart.map((item) => ({
-        product: item.product,
-        quantity: item.quantity,
-        subtotal: item.product.pricePerUnit * item.quantity
-      })),
-      breakdown,
-      otpCode,
-      isOtpVerified: false,
-      status: 'DEPOSIT_PENDING',
-      currentStep: 1,
-      paymentMethod,
-      escrowTransactions: [],
-      auditLogs: [
-        {
-          id: `log-create-${Date.now()}`,
-          actorRole: 'BUYER',
-          actorName: currentUser.name,
-          action: 'ORDER_INITIATED',
-          details: `Initiated order for ${cart.length} materials items + Isuzu ${selectedTruck?.model || 'Truck'} + Labor.`,
-          timestamp: now
-        }
-      ],
-      createdAt: now,
-      updatedAt: now
-    };
-
-    // Lock Deposit and execute fuel advance
-    const lockedOrder = lockOrderDeposit(initialOrder, paymentMethod, paymentResult.txRef);
-
-    setOrders((prev) => [lockedOrder, ...prev]);
-    setActiveOrder(lockedOrder);
-
-    // Notifications
-    addNotification({
-      title: `${paymentMethod} Deposit Secured`,
-      body: `ETB ${breakdown.deposit20Amount.toLocaleString()} (20% deposit) locked in BuildLink Escrow for ${orderNum}.`,
-      type: paymentMethod === 'TELEBIRR' ? 'TELEBIRR' : paymentMethod === 'CHAPA' ? 'CHAPA' : 'CBE_BIRR'
-    });
-
-    addNotification({
-      title: '50% Driver Fuel Advance Paid',
-      body: `ETB ${breakdown.driverFuelAdvance50Amount.toLocaleString()} auto-disbursed to ${lockedOrder.driver?.name}.`,
-      type: 'DISPATCH'
-    });
-
-    addNotification({
-      title: 'Site Delivery OTP Code',
-      body: `Site Manager OTP for ${orderNum}: ${otpCode}. Provide this ONLY after material verification at site gate.`,
-      type: 'SMS_OTP'
-    });
-
-    return {
-      success: true,
-      orderId: lockedOrder.id,
-      txRef: paymentResult.txRef
-    };
-  };
-
-  // Step 2 -> 3: Driver Dispatches
-  const dispatchActiveOrder = () => {
-    if (!activeOrder) return;
-    const dispatched = dispatchOrderToTransit(activeOrder);
-    setActiveOrder(dispatched);
-    setOrders((prev) => prev.map((o) => (o.id === dispatched.id ? dispatched : o)));
-
-    addNotification({
-      title: 'Isuzu Logistics Dispatched',
-      body: `Truck ${activeOrder.truck?.plateNumber} is now IN TRANSIT to ${activeOrder.deliverySiteAddress}.`,
-      type: 'DISPATCH'
-    });
-  };
-
-  // Step 3 -> 4: Truck Arrives at Site
-  const markTruckArrived = () => {
-    if (!activeOrder) return;
-    const arrived = markTruckArrivedAtSite(activeOrder);
-    setActiveOrder(arrived);
-    setOrders((prev) => prev.map((o) => (o.id === arrived.id ? arrived : o)));
-
-    addNotification({
-      title: 'Truck Arrived at Site Gate',
-      body: `Driver is waiting at ${activeOrder.deliverySiteAddress}. Please inspect materials and submit 4-digit OTP.`,
-      type: 'SMS_OTP'
-    });
-  };
-
-  // Step 4 -> 5: OTP Verified & Automatic Split Payouts
-  const verifySiteOtp = (inputOtp: string) => {
-    if (!activeOrder) return { success: false, message: 'No active order found.' };
-    const result = verifyDeliveryOTP(activeOrder, inputOtp);
-    
-    if (result.success && result.updatedOrder) {
-      setActiveOrder(result.updatedOrder);
-      setOrders((prev) => prev.map((o) => (o.id === result.updatedOrder!.id ? result.updatedOrder! : o)));
-
-      addNotification({
-        title: 'Escrow Settlement Executed!',
-        body: `Order #${activeOrder.orderNumber} delivered & verified. Supplier (95%), Driver balance, and Labor crew paid in full.`,
-        type: 'ESCROW_PAYOUT'
+    let txRef = '';
+    let paidAt = nowIso();
+    try {
+      const res = await fetch('/api/escrow/pay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount, phone, channel, purpose }),
       });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Payment failed');
+      txRef = data.txRef;
+      paidAt = data.paidAt;
+    } catch (e: any) {
+      if (e?.message && e.message !== 'Failed to fetch' && !/network/i.test(e.message)) throw e;
+      const local = await simulateChapaCheckout({ amount, phone, channel, purpose });
+      txRef = local.txRef;
+      paidAt = local.paidAt;
     }
 
-    return {
-      success: result.success,
-      message: result.message
-    };
-  };
-
-  // Supplier inventory management
-  const addNewProduct = (prodData: Omit<ProductItem, 'id' | 'supplierId' | 'supplierName' | 'supplierPhone'>) => {
-    const newProduct: ProductItem = {
-      ...prodData,
-      id: `prod-custom-${Date.now()}`,
-      supplierId: currentUser.id,
-      supplierName: currentUser.companyName || currentUser.name,
-      supplierPhone: currentUser.phone
-    };
-    setProducts((prev) => [newProduct, ...prev]);
-    addNotification({
-      title: 'Product Added to Catalog',
-      body: `${newProduct.name} is now live with direct pricing for contractors.`,
-      type: 'DISPATCH'
-    });
-  };
-
-  const updateProduct = (productId: string, price: number, stock: number) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId ? { ...p, pricePerUnit: price, inStockQty: stock } : p
-      )
+    const order = holdPayment(
+      {
+        orderNumber: `BL-2026-${101 + ordersRef.current.length}`,
+        buyerId: currentUser.id,
+        buyerName: currentUser.name,
+        buyerPhone: currentUser.phone,
+        supplierId: quote.supplier.id,
+        supplierName: quote.supplier.supplier!.businessName,
+        siteLocationId,
+        siteAddress: siteAddress || 'Construction site',
+        route: quote.route,
+        items: quote.items,
+        deliveryFee: quote.deliveryFee,
+        labor:
+          agent && labor
+            ? {
+                agentId: agent.id,
+                agentName: agent.name,
+                agentPhone: agent.phone,
+                workersRequested: labor.workers,
+                dailyRatePerWorker: agent.agent!.dailyRatePerWorker,
+                cost: laborCost,
+                assignedWorkerIds: [],
+                status: 'REQUESTED',
+              }
+            : undefined,
+      },
+      { txRef, channel, payerPhone: phone, paidAt }
     );
-  };
 
-  const updateTruckStatus = (truckId: string, status: 'IDLE' | 'ASSIGNED' | 'IN_TRANSIT' | 'OFFLINE') => {
-    setTrucks((prev) =>
-      prev.map((t) => (t.id === truckId ? { ...t, status } : t))
+    setOrders((prev) => [order, ...prev]);
+    setListings((prev) =>
+      prev.map((l) => {
+        const line = quote.items.find((i) => i.materialKey === l.materialKey);
+        return line && l.supplierId === quote.supplier.id ? { ...l, inStockQty: Math.max(0, l.inStockQty - line.quantity) } : l;
+      })
     );
+    setCart([]);
+
+    addNotification({ title: 'Chapa payment held', body: `${order.breakdown.totalHeld.toLocaleString()} ETB held for ${order.orderNumber}. Ref ${txRef}.`, type: 'CHAPA', audience: 'BUYER' });
+    addNotification({ title: 'SMS: your delivery OTP', body: `BuildLink: OTP for ${order.orderNumber} is ${order.otpCode}. Give it only after you inspect the goods.`, type: 'SMS_OTP', audience: 'BUYER' });
+    addNotification({ title: 'New paid order', body: `${order.orderNumber}: ${order.items.length} items to ${order.siteAddress}. Payment is held, accept to start.`, type: 'DELIVERY', audience: 'SUPPLIER' });
+    if (order.labor) {
+      addNotification({ title: 'Labor request', body: `${order.orderNumber}: ${order.labor.workersRequested} workers needed at ${order.siteAddress}.`, type: 'LABOR', audience: 'AGENT' });
+    }
+    return order;
   };
 
-  const resetDemoData = () => {
-    setOrders([INITIAL_DEMO_ORDER]);
-    setActiveOrder(INITIAL_DEMO_ORDER);
-    setCart([{ product: MOCK_PRODUCTS[0], quantity: 100 }]);
-    setProducts(MOCK_PRODUCTS);
-    setTrucks(MOCK_TRUCKS);
-    setLaborCrews(MOCK_LABOR_CREWS);
-    addNotification({
-      title: 'Demo Environment Reset',
-      body: 'Reset to initial Addis Ababa construction scenario with active Order #BL-AA-2026-101.',
-      type: 'DISPATCH'
+  const verifyOtp = (orderId: string, otp: string) => {
+    const existing = ordersRef.current.find((o) => o.id === orderId);
+    if (!existing) return { success: false, message: 'Order not found.' };
+    const result = verifyOtpAndRelease(existing, otp);
+    if (result.success && result.order) {
+      const released = result.order;
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? released : o)));
+      addNotification({ title: 'Funds released', body: `${released.orderNumber}: ${released.breakdown.supplierPayout.toLocaleString()} ETB sent to ${released.supplierName} via Chapa transfer.`, type: 'PAYOUT', audience: 'SUPPLIER' });
+      if (released.labor) {
+        addNotification({ title: 'Labor payment released', body: `${released.breakdown.agentPayout.toLocaleString()} ETB sent for ${released.labor.workersRequested} workers.`, type: 'PAYOUT', audience: 'AGENT' });
+      }
+      addNotification({ title: 'Delivery confirmed', body: `${released.orderNumber} is complete. Thank you.`, type: 'PAYOUT', audience: 'BUYER' });
+    }
+    return { success: result.success, message: result.message };
+  };
+
+  const rejectDelivery = (orderId: string, reason: string) => {
+    const o = updateOrder(orderId, (x) => engineReject(x, reason));
+    if (o) {
+      addNotification({ title: 'Delivery disputed', body: `${o.orderNumber}: ${reason}. Funds stay held.`, type: 'SYSTEM', audience: 'ADMIN' });
+      addNotification({ title: 'Buyer rejected the delivery', body: `${o.orderNumber}: ${reason}. Admin will review.`, type: 'SYSTEM', audience: 'SUPPLIER' });
+    }
+  };
+
+  // ---------- Supplier ----------
+  const upsertListing = (materialKey: string, pricePerUnit: number, inStockQty: number, minOrderQty: number) => {
+    if (!currentUser || currentUser.role !== 'SUPPLIER' || currentUser.verificationStatus !== 'VERIFIED') return;
+    setListings((prev) => {
+      const found = prev.find((l) => l.supplierId === currentUser.id && l.materialKey === materialKey);
+      if (found) return prev.map((l) => (l.id === found.id ? { ...l, pricePerUnit, inStockQty, minOrderQty } : l));
+      return [...prev, { id: makeId('lst'), supplierId: currentUser.id, materialKey, pricePerUnit, inStockQty, minOrderQty }];
     });
+    addNotification({ title: 'Listing saved', body: `${getMaterial(materialKey).name} at ${pricePerUnit} ETB is live for buyers.`, type: 'SYSTEM', audience: 'SUPPLIER' });
+  };
+  const removeListing = (listingId: string) => {
+    if (!currentUser) return;
+    setListings((prev) => prev.filter((l) => !(l.id === listingId && l.supplierId === currentUser.id)));
+  };
+
+  const updateSupplierSettings = (s: SupplierSettings) => {
+    if (!currentUser?.supplier) return;
+    updateUser(currentUser.id, (u) => ({ ...u, supplier: { ...u.supplier!, ...s } }));
+    addSystemLog({
+      userId: currentUser.id,
+      actorRole: 'SUPPLIER',
+      actorName: currentUser.name,
+      action: 'DELIVERY_SETTINGS_UPDATED',
+      details: `Base fee ${s.baseDeliveryFee} ETB, ${s.ratePerKm} ETB/km, truck ${s.truck.plateNumber} (${s.truck.capacityTons} t).`,
+    });
+    addNotification({ title: 'Delivery settings saved', body: 'New quotes use your updated fee and truck.', type: 'SYSTEM', audience: 'SUPPLIER' });
+  };
+
+  const actor = () => currentUser?.name || 'User';
+
+  const acceptOrder = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineAccept(x, actor()));
+    if (o) addNotification({ title: 'Supplier accepted', body: `${o.supplierName} accepted ${o.orderNumber} and is loading.`, type: 'DELIVERY', audience: 'BUYER' });
+  };
+  const startDelivery = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineStart(x, actor()));
+    if (o) addNotification({ title: 'Truck on the way', body: `${o.orderNumber}: ${o.route.distanceKm} km, about ${o.route.etaMinutes} min.`, type: 'DELIVERY', audience: 'BUYER' });
+  };
+  const markArrived = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineArrived(x, actor()));
+    if (o) addNotification({ title: 'Truck at your site', body: `Inspect the goods for ${o.orderNumber}, then enter your OTP.`, type: 'SMS_OTP', audience: 'BUYER' });
+  };
+
+  // ---------- Agent ----------
+  const assignWorkers = (orderId: string, workerIds: string[]) => {
+    if (!currentUser) return;
+    const busy = busyWorkers(ordersRef.current.filter((o) => o.id !== orderId), currentUser.id);
+    const clash = workerIds.find((id) => busy.has(id));
+    if (clash) {
+      const w = currentUser.agent?.workers.find((x) => x.id === clash);
+      addNotification({ title: 'Worker already booked', body: `${w?.name || 'A worker'} is on ${busy.get(clash)}. Pick someone else.`, type: 'LABOR', audience: 'AGENT' });
+      return;
+    }
+    const o = updateOrder(orderId, (x) => engineAssign(x, workerIds, actor()));
+    if (o) addNotification({ title: 'Workers assigned', body: `${workerIds.length} workers assigned for ${o.orderNumber}.`, type: 'LABOR', audience: 'BUYER' });
+  };
+  const markCrewOnSite = (orderId: string) => {
+    const o = updateOrder(orderId, (x) => engineCrewOnSite(x, actor()));
+    if (o) addNotification({ title: 'Crew on site', body: `The offloading crew arrived for ${o.orderNumber}.`, type: 'LABOR', audience: 'BUYER' });
+  };
+  const addWorker = (worker: Omit<Worker, 'id'>) => {
+    if (!currentUser?.agent) return;
+    updateUser(currentUser.id, (u) => ({
+      ...u,
+      agent: { ...u.agent!, workers: [...u.agent!.workers, { ...worker, id: makeId('wk') }] },
+    }));
+  };
+  const updateWorker = (workerId: string, patch: Omit<Worker, 'id'>) => {
+    if (!currentUser?.agent) return;
+    updateUser(currentUser.id, (u) => ({
+      ...u,
+      agent: { ...u.agent!, workers: u.agent!.workers.map((w) => (w.id === workerId ? { ...w, ...patch } : w)) },
+    }));
+  };
+  const removeWorker = (workerId: string) => {
+    if (!currentUser?.agent) return { ok: false, error: 'Not an agent account.' };
+    const job = busyWorkers(ordersRef.current, currentUser.id).get(workerId);
+    if (job) return { ok: false, error: `This worker is booked on ${job}. Remove them after the job is released.` };
+    updateUser(currentUser.id, (u) => ({ ...u, agent: { ...u.agent!, workers: u.agent!.workers.filter((w) => w.id !== workerId) } }));
+    return { ok: true };
+  };
+  const updateAgentSettings = (s: { dailyRatePerWorker: number; areaLocationId: string }) => {
+    if (!currentUser?.agent) return;
+    updateUser(currentUser.id, (u) => ({ ...u, agent: { ...u.agent!, ...s } }));
+    addSystemLog({
+      userId: currentUser.id,
+      actorRole: 'AGENT',
+      actorName: currentUser.name,
+      action: 'AGENT_SETTINGS_UPDATED',
+      details: `Daily rate set to ${s.dailyRatePerWorker} ETB per worker.`,
+    });
+    addNotification({ title: 'Rate saved', body: `New bookings use ${s.dailyRatePerWorker} ETB per worker per day. Paid jobs keep their price.`, type: 'LABOR', audience: 'AGENT' });
+  };
+
+  const resetDemoData = async () => {
+    await applySeed(sessionUserId);
+    addNotification({ title: 'Demo reset', body: 'Seed accounts, listings and orders restored.', type: 'SYSTEM', audience: 'ALL' });
   };
 
   return (
     <BuildLinkContext.Provider
       value={{
-        currentRole,
+        ready,
+        users,
         currentUser,
-        setRole,
-        products,
+        listings,
         cart,
-        addToCart,
-        removeFromCart,
-        updateCartQuantity,
-        clearCart,
-        selectedLocation,
-        deliverySiteAddress,
-        setDeliveryDestination,
-        selectedTruck,
-        selectedLaborCrew,
-        setSelectedTruck,
-        setSelectedLaborCrew,
-        trucks,
-        laborCrews,
-        activeOrder,
         orders,
-        setActiveOrder,
-        placeOrderAndPayDeposit,
-        dispatchActiveOrder,
-        markTruckArrived,
-        verifySiteOtp,
-        addNewProduct,
-        updateProduct,
-        updateTruckStatus,
+        systemLogs,
         notifications,
+        siteLocationId,
+        siteAddress,
+        setSite,
+        login,
+        loginAs,
+        logout,
+        updateProfile,
+        changePassword,
+        isPhoneTaken,
+        isTinTaken,
+        isFinTaken,
+        registrationDraft,
+        setRegistrationDraft,
+        registerBuyer,
+        registerSupplier,
+        registerAgent,
+        resubmitSupplier,
+        resubmitAgent,
+        approveUser,
+        rejectUser,
+        refundOrder,
+        releaseDisputed,
+        setUserSuspended,
+        adminRemoveListing,
+        addToCart,
+        addManyToCart,
+        setCartQty,
+        removeFromCart,
+        clearCart,
+        placeOrder,
+        verifyOtp,
+        rejectDelivery,
+        upsertListing,
+        removeListing,
+        updateSupplierSettings,
+        acceptOrder,
+        startDelivery,
+        markArrived,
+        assignWorkers,
+        markCrewOnSite,
+        addWorker,
+        updateWorker,
+        removeWorker,
+        updateAgentSettings,
+        addNotification,
         dismissNotification,
-        resetDemoData
+        resetDemoData,
       }}
     >
       {children}
@@ -441,9 +778,11 @@ export function BuildLinkProvider({ children }: { children: ReactNode }) {
 }
 
 export function useBuildLinkStore() {
-  const context = useContext(BuildLinkContext);
-  if (!context) {
-    throw new Error('useBuildLinkStore must be used within a BuildLinkProvider');
-  }
-  return context;
+  const ctx = useContext(BuildLinkContext);
+  if (!ctx) throw new Error('useBuildLinkStore must be used within BuildLinkProvider');
+  return ctx;
+}
+
+export function notificationsFor(list: AppNotification[], role: Role | null): AppNotification[] {
+  return list.filter((n) => n.audience === 'ALL' || n.audience === role);
 }
