@@ -1,0 +1,21 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Prisma local database files
+prisma/*.db
+prisma/*.db-journal
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/

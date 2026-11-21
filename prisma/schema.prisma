@@ -1,0 +1,172 @@
+// Prisma Schema for BuildLink Ethiopia
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id           String    @id @default(cuid())
+  name         String
+  phone        String    @unique
+  email        String?   @unique
+  role         String    // BUYER, SUPPLIER, DRIVER, ADMIN
+  companyName  String?
+  subCity      String?   // Bole, Gotera, Megenagna, Kaliti, Piassa, etc.
+  isVerified   Boolean   @default(false)
+  avatarUrl    String?
+  rating       Float     @default(4.9)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relationships
+  products         Product[]
+  trucks           Truck[]
+  buyerOrders      Order[]             @relation("BuyerOrders")
+  supplierOrders   Order[]             @relation("SupplierOrders")
+  driverOrders     Order[]             @relation("DriverOrders")
+}
+
+model Product {
+  id              String      @id @default(cuid())
+  name            String
+  amharicName     String?
+  category        String      // CEMENT, SAND, STEEL_REBAR, BLOCKS, AGGREGATE, FINISHING
+  gradeOrSpec     String      // e.g., "42.5R High Grade", "16mm Deformed Bar", "Mojo Coarse Sand"
+  unitOfMeasure   String      // "Quintal (50kg)", "m³", "Ton", "Piece"
+  pricePerUnit    Float       // Direct Supplier Price in ETB
+  delalaAvgPrice  Float       // Middleman / Market Average Price in ETB
+  minOrderQty     Int         @default(1)
+  inStockQty      Int         @default(1000)
+  originLocation  String      // e.g. "Dangote Depot Gotera", "National Cement Kaliti"
+  supplierId      String
+  supplier        User        @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  orderItems      OrderItem[]
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+}
+
+model Truck {
+  id                String    @id @default(cuid())
+  plateNumber       String    @unique // e.g. "3-AA-94821"
+  model             String    // "Isuzu NPR (3.5T)", "Isuzu FSR (7T)", "Isuzu FVR (15T)", "Sino Tipper (20m³)"
+  capacityTons      Float
+  capacityVolumeM3  Float
+  baseTaraLocation  String    // "Gotera Tara", "Kaliti Customs Port", "Megenagna Station", "Tor Hailoch"
+  currentLat        Float
+  currentLng        Float
+  status            String    @default("IDLE") // IDLE, ASSIGNED, IN_TRANSIT, OFFLINE
+  ratePerKm         Float     @default(120.0) // ETB / km
+  baseLoadingFee    Float     @default(1500.0) // ETB
+  driverId          String
+  driver            User      @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  orders            Order[]
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+model LaborCrew {
+  id                  String    @id @default(cuid())
+  crewName            String    // "Gotera Day-Labor Offloading Crew #4"
+  leaderName          String
+  leaderPhone         String
+  baseLocation        String    // "Gotera", "Megenagna", "Merkato", "Kaliti"
+  teamSize            Int       @default(4)
+  dailyRatePerPerson  Float     @default(500.0) // ETB per person/day
+  status              String    @default("AVAILABLE") // AVAILABLE, BOOKED
+  rating              Float     @default(4.8)
+  orders              Order[]
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+}
+
+model Order {
+  id                    String              @id @default(cuid())
+  orderNumber           String              @unique // "BL-AA-2026-104"
+  buyerId               String
+  buyer                 User                @relation("BuyerOrders", fields: [buyerId], references: [id])
+  supplierId            String
+  supplier              User                @relation("SupplierOrders", fields: [supplierId], references: [id])
+  truckId               String?
+  truck                 Truck?              @relation(fields: [truckId], references: [id])
+  driverId              String?
+  driver                User?               @relation("DriverOrders", fields: [driverId], references: [id])
+  laborCrewId           String?
+  laborCrew             LaborCrew?          @relation(fields: [laborCrewId], references: [id])
+  
+  // Delivery Destination (Addis Ababa)
+  deliverySubCity       String              // "Bole", "Gotera", "CMC", "Ayat", "Lebu", "Kaliti"
+  deliverySiteAddress   String              // "Bole Bulbula Site 4 Commercial Tower"
+  deliveryLat           Float               @default(9.0054)
+  deliveryLng           Float               @default(38.7636)
+  distanceKm            Float               @default(12.5)
+
+  // Financial Breakdown in ETB
+  materialCost          Float
+  freightCost           Float
+  laborCost             Float
+  totalAmount           Float
+
+  // Escrow Structure
+  escrowDepositPaid     Float               @default(0.0) // 20% Deposit locked upon confirmation
+  escrowRemaining       Float               @default(0.0) // 80% Remaining
+  driverFuelAdvancePaid Float               @default(0.0) // 50% of Freight released to driver upon dispatch
+  
+  // OTP Verification Code
+  otpCode               String              // 4 digits: e.g. "8491"
+  isOtpVerified         Boolean             @default(false)
+
+  // State Machine Status
+  status                String              @default("DEPOSIT_PENDING") // DEPOSIT_PENDING, ORDER_LOCKED, IN_TRANSIT, ARRIVED_AT_SITE, DELIVERED_AND_VERIFIED, COMPLETED, DISPUTED
+  currentStep           Int                 @default(1)
+  paymentMethod         String              @default("TELEBIRR") // TELEBIRR, CHAPA, CBE_BIRR
+
+  // Relationships
+  items                 OrderItem[]
+  escrowTransactions    EscrowTransaction[]
+  auditLogs             AuditLog[]
+
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+}
+
+model OrderItem {
+  id          String    @id @default(cuid())
+  orderId     String
+  order       Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product   @relation(fields: [productId], references: [id])
+  quantity    Int
+  unitPrice   Float
+  subtotal    Float
+  createdAt   DateTime  @default(now())
+}
+
+model EscrowTransaction {
+  id              String    @id @default(cuid())
+  orderId         String
+  order           Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  transactionType String    // DEPOSIT_20, FUEL_ADVANCE_50, FINAL_PAYOUT_SUPPLIER, FINAL_PAYOUT_DRIVER, FINAL_PAYOUT_LABOR, PLATFORM_FEE
+  recipientType   String    // ESCROW_VAULT, DRIVER, SUPPLIER, LABOR_CREW, PLATFORM_TREASURY
+  recipientName   String
+  paymentGateway  String    // TELEBIRR, CHAPA, CBE_BIRR
+  referenceCode   String    // e.g. "TXN-TLB-892019"
+  amount          Float     // in ETB
+  status          String    // PENDING, LOCKED_IN_ESCROW, RELEASED_TO_BENEFICIARY
+  notes           String?
+  timestamp       DateTime  @default(now())
+}
+
+model AuditLog {
+  id          String    @id @default(cuid())
+  orderId     String?
+  order       Order?    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  actorRole   String    // BUYER, SUPPLIER, DRIVER, ADMIN, SYSTEM_ESCROW
+  actorName   String
+  action      String    // e.g. "DEPOSIT_LOCKED", "FUEL_ADVANCE_DISBURSED", "OTP_VERIFIED", "FUNDS_SPLIT"
+  details     String
+  timestamp   DateTime  @default(now())
+}
